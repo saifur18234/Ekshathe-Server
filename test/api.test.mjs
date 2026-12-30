@@ -1,25 +1,27 @@
-// Backend integration tests (Phase 8.3) — isolated ekshathe_test only.
+// Backend integration tests (Phases 8.3 / 8.5.1) — isolated ekshathe_test only.
 //
 // Safety contract (fail-closed, evaluated BEFORE the server is spawned):
 //  - Config is read ONLY from server/.env.test.local (plus explicit
 //    process.env overrides, which the spawn step also uses).
 //  - DB_NAME must be exactly "ekshathe_test".
-//  - The MongoDB URI must not name any other database: its pathname is
-//    either "/ekshathe_test" or "/" (no db pinned). The server always
-//    selects the database via DB_NAME (server/index.js: client.db(DB_NAME)),
-//    so a root pathname cannot silently select a different database.
-//    Any other pathname aborts the run.
+//  - The MongoDB URI pathname must be exactly "/ekshathe_test".
+//    Any other pathname (including "/") aborts the run.
 //  - The server is spawned from the workspace root so its dotenv/config
 //    import finds no .env file; injected process env (from the test file)
 //    takes precedence and is never overridden by dotenv.
-//  - Tests are non-mutating: GETs plus unauthenticated/garbage-token
-//    requests that the auth middleware rejects before any write.
+//  - Mutating tests (event create/update/delete, join/leave) use synthetic
+//    identities minted against a local stub JWKS server (test-only keypair,
+//    issuer/audience = stub origin) so the backend's real JWKS verification
+//    path is exercised without any real user accounts. Cleanup deletes only
+//    events created by this run (tracked by ID, verified by ownership).
 //  - No secret values are ever printed (names/verdicts only).
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,9 +58,10 @@ try {
 } catch {
   assert.fail("MONGODB_URI is not a valid URL");
 }
-assert.ok(
-  uriPath === "/ekshathe_test" || uriPath === "/" || uriPath === "",
-  "MONGODB_URI names a different database than ekshathe_test — refusing to run",
+assert.equal(
+  uriPath,
+  "/ekshathe_test",
+  "MONGODB_URI pathname must be exactly /ekshathe_test — refusing to run",
 );
 
 // --- Server lifecycle (spawned only after the guard passes) ---
@@ -80,7 +83,41 @@ async function waitForHealth(timeoutMs = 30000) {
   throw new Error(`server did not become ready:\n${childLog.slice(-500)}`);
 }
 
+// Test-only JWKS stub + minted identities (never leaves this process).
+let stubServer;
+let stubClientUrl;
+let tokenA;
+let tokenB;
+let sharedEventId = null;
+
+async function mintToken({ name, email }, privateKey, kid) {
+  return await new SignJWT({ name, email })
+    .setProtectedHeader({ alg: "EdDSA", kid })
+    .setIssuer(stubClientUrl)
+    .setAudience(stubClientUrl)
+    .setSubject(email)
+    .setExpirationTime("10m")
+    .sign(privateKey);
+}
+
 before(async () => {
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+  const kid = "phase851-test-key";
+  const jwk = { ...(await exportJWK(publicKey)), kid, alg: "EdDSA", use: "sig" };
+  stubServer = createServer((req, res) => {
+    if (req.url === "/api/auth/jwks") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ keys: [jwk] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((r) => stubServer.listen(0, "127.0.0.1", r));
+  stubClientUrl = `http://127.0.0.1:${stubServer.address().port}`;
+
+  tokenA = await mintToken({ name: "Phase851 Tester A", email: "phase851-a@test.local" }, privateKey, kid);
+  tokenB = await mintToken({ name: "Phase851 Tester B", email: "phase851-b@test.local" }, privateKey, kid);
+
   child = spawn(
     process.execPath,
     ["--env-file", testEnvPath, join(serverDir, "index.js")],
@@ -91,7 +128,7 @@ before(async () => {
         PORT: String(PORT),
         MONGODB_URI,
         DB_NAME,
-        CLIENT_URL,
+        CLIENT_URL: stubClientUrl, // JWKS + iss/aud point at the stub above
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -102,12 +139,25 @@ before(async () => {
 });
 
 after(async () => {
-  if (!child || child.exitCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise((r) => child.once("exit", r)),
-    new Promise((r) => setTimeout(() => { child.kill("SIGKILL"); r(); }, 5000)),
-  ]);
+  try {
+    // Safety net: remove the shared-state event if a test failed mid-flight.
+    if (sharedEventId && tokenA) {
+      await fetch(`${BASE}/events/${sharedEventId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      }).catch(() => {});
+      sharedEventId = null;
+    }
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(() => { child.kill("SIGKILL"); r(); }, 5000)),
+      ]);
+    }
+    if (stubServer) await new Promise((r) => stubServer.close(r));
+  }
 });
 
 const get = (path, headers) => fetch(BASE + path, { headers });
@@ -199,4 +249,108 @@ test("protected endpoints reject unauthenticated requests", async () => {
 test("protected endpoints reject garbage bearer tokens", async () => {
   const r = await get("/my-events", { Authorization: "Bearer not-a-real-jwt" });
   assert.equal(r.status, 401);
+});
+
+// --- Phase 8.5.1: authentication edge cases, validation, ownership, join ---
+
+const authFetch = (method, path, token, body) => fetch(BASE + path, {
+  method,
+  headers: {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  },
+  body: body ? JSON.stringify(body) : undefined,
+});
+
+const futureDate = () => new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+const validPayload = (overrides = {}) => ({
+  title: "Phase851 Test Event",
+  description: "Synthetic temporary event for Phase 8.5.1 isolated backend tests.",
+  eventType: "Cleanup",
+  thumbnail: "https://images.unsplash.com/photo-1618477461853-cf6ed80faba5?auto=format&fit=crop&w=800&q=80",
+  location: "Phase851 Test Area",
+  eventDate: futureDate(),
+  ...overrides,
+});
+
+test("malformed authorization headers are rejected with 401", async () => {
+  for (const header of ["Bearer", "Token abc123", "Bearer "]) {
+    const r = await get("/my-events", { Authorization: header });
+    assert.equal(r.status, 401, `header ${JSON.stringify(header)} must be 401`);
+  }
+});
+
+test("forged structured JWT is rejected with 401", async () => {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const forged = `${b64({ alg: "EdDSA", kid: "phase851-test-key", typ: "JWT" })}.${b64({ email: "phase851-a@test.local", iss: stubClientUrl, aud: stubClientUrl })}.forgedsignature`;
+  const r = await get("/my-events", { Authorization: `Bearer ${forged}` });
+  assert.equal(r.status, 401);
+});
+
+test("event validation rejects bad payloads with 400 (never 500)", async () => {
+  const cases = [
+    ["missing title", (() => { const p = validPayload(); delete p.title; return p; })()],
+    ["invalid event type", validPayload({ eventType: "Nonsense" })],
+    ["past date", validPayload({ eventDate: "2020-01-01" })],
+    ["impossible calendar date", validPayload({ eventDate: "2027-02-30" })],
+    ["numeric title (type confusion)", validPayload({ title: 12345 })],
+  ];
+  for (const [label, payload] of cases) {
+    const r = await authFetch("POST", "/events", tokenA, payload);
+    assert.equal(r.status, 400, `${label} must be 400, got ${r.status}`);
+  }
+});
+
+test("ownership authorization and join lifecycle (with cleanup)", async (t) => {
+  let eventId = null;
+  try {
+    // Create as owner A.
+    const created = await authFetch("POST", "/events", tokenA, validPayload());
+    assert.equal(created.status, 201);
+    eventId = (await created.json()).insertedId;
+    assert.ok(eventId, "created event id present");
+    sharedEventId = eventId;
+
+    // B cannot update or delete; event remains unmodified.
+    const upd = validPayload({ title: "Hijacked Title" });
+    assert.equal((await authFetch("PUT", `/events/${eventId}`, tokenB, upd)).status, 403);
+    assert.equal((await authFetch("DELETE", `/events/${eventId}`, tokenB)).status, 403);
+    const afterB = await (await get(`/events/${eventId}`)).json();
+    assert.equal(afterB.event.title, "Phase851 Test Event");
+
+    // Owner A can update.
+    const updA = validPayload({ title: "Phase851 Test Event Updated" });
+    assert.equal((await authFetch("PUT", `/events/${eventId}`, tokenA, updA)).status, 200);
+    const afterA = await (await get(`/events/${eventId}`)).json();
+    assert.equal(afterA.event.title, "Phase851 Test Event Updated");
+
+    // Join lifecycle: anon 401, B joins, duplicate 409, status reflects it.
+    assert.equal((await authFetch("POST", `/events/${eventId}/join`, null)).status, 401);
+    assert.equal((await authFetch("POST", `/events/${eventId}/join`, tokenB)).status, 201);
+    assert.equal((await authFetch("POST", `/events/${eventId}/join`, tokenB)).status, 409);
+
+    const statusB = await (await authFetch("GET", `/events/${eventId}/joined`, tokenB)).json();
+    assert.equal(statusB.joined, true);
+    const statusA = await (await authFetch("GET", `/events/${eventId}/joined`, tokenA)).json();
+    assert.equal(statusA.joined, false);
+
+    const joinedB = await (await authFetch("GET", "/joined", tokenB)).json();
+    assert.ok(joinedB.events.some((e) => e._id === eventId));
+
+    // Leave succeeds and state clears.
+    assert.equal((await authFetch("DELETE", `/events/${eventId}/join`, tokenB)).status, 200);
+    const statusAfterLeave = await (await authFetch("GET", `/events/${eventId}/joined`, tokenB)).json();
+    assert.equal(statusAfterLeave.joined, false);
+    const joinedAfter = await (await authFetch("GET", "/joined", tokenB)).json();
+    assert.ok(!joinedAfter.events.some((e) => e._id === eventId));
+  } finally {
+    // Cleanup: delete ONLY the event created by this test, as its owner.
+    if (eventId) {
+      const del = await authFetch("DELETE", `/events/${eventId}`, tokenA).catch(() => null);
+      assert.equal(del?.status, 200, "cleanup delete must succeed");
+      const gone = await get(`/events/${eventId}`);
+      assert.equal(gone.status, 404, "cleaned event must be gone");
+      sharedEventId = null;
+    }
+  }
 });
