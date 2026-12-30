@@ -118,6 +118,42 @@ test("health endpoint responds 200", async () => {
   assert.match(await r.text(), /API is running/);
 });
 
+test("liveness endpoint returns minimal JSON", async () => {
+  const r = await get("/health");
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true });
+});
+
+test("liveness endpoint does not depend on MongoDB", async () => {
+  // Import the app in production mode (no listen-on-boot, no DB connect at
+  // import) pointed at an unreachable MongoDB, then serve it ephemerally.
+  // /health is registered before the DB-connect middleware, so it must
+  // still answer 200 without any database connection being made.
+  const prev = {
+    MONGODB_URI: process.env.MONGODB_URI,
+    CLIENT_URL: process.env.CLIENT_URL,
+    NODE_ENV: process.env.NODE_ENV,
+  };
+  process.env.MONGODB_URI = "mongodb://127.0.0.1:1/ekshathe_test";
+  process.env.CLIENT_URL = CLIENT_URL;
+  process.env.NODE_ENV = "production";
+  let srv;
+  try {
+    const mod = await import("../index.js");
+    srv = mod.default.listen(0);
+    await new Promise((resolve) => srv.once("listening", resolve));
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/health`);
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: true });
+  } finally {
+    if (srv) await new Promise((r) => srv.close(r));
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 test("public events endpoint returns JSON list", async () => {
   const r = await get("/events");
   assert.equal(r.status, 200);

@@ -8,6 +8,10 @@ const app = express();
 app.use(cors({ origin: process.env.CLIENT_URL, credentials: true }));
 app.use(express.json());
 
+// Liveness probe: registered before the MongoDB-connect middleware below so
+// it reflects process health independently of database reachability.
+app.get("/health", (req, res) => res.json({ ok: true }));
+
 const port = process.env.PORT || 8000;
 
 const client = new MongoClient(process.env.MONGODB_URI);
