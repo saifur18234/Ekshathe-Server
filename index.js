@@ -5,6 +5,22 @@ import cors from "cors";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
+
+// Baseline security headers (native, no dependency). Registered first so
+// every response — including CORS preflights and error responses — carries
+// them, without altering CORS, auth, or route behavior. No CSP/HSTS here:
+// this JSON API sets no browser documents, and HSTS is terminated at the
+// hosting edge (Vercel).
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-XSS-Protection", "0");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  next();
+});
+
 app.use(cors({ origin: process.env.CLIENT_URL, credentials: true }));
 app.use(express.json());
 

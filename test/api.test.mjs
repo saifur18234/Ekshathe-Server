@@ -354,3 +354,41 @@ test("ownership authorization and join lifecycle (with cleanup)", async (t) => {
     }
   }
 });
+
+// --- Phase 8.5.2: baseline security headers ---
+
+function assertSecurityHeaders(res) {
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.equal(res.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(res.headers.get("x-xss-protection"), "0");
+  assert.equal(res.headers.get("cross-origin-resource-policy"), "cross-origin");
+  assert.equal(res.headers.get("x-powered-by"), null);
+}
+
+test("security headers present on liveness and list responses", async () => {
+  assertSecurityHeaders(await get("/health"));
+  assertSecurityHeaders(await get("/events"));
+  assertSecurityHeaders(await get("/"));
+});
+
+test("security headers present on error responses", async () => {
+  const r = await get("/events/not-an-object-id");
+  assert.equal(r.status, 400);
+  assertSecurityHeaders(r);
+});
+
+test("CORS preflight behaviour is unchanged with security headers", async () => {
+  const r = await fetch(`${BASE}/events`, {
+    method: "OPTIONS",
+    headers: {
+      Origin: stubClientUrl,
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "authorization,content-type",
+    },
+  });
+  assert.equal(r.headers.get("access-control-allow-origin"), stubClientUrl);
+  assert.equal(r.headers.get("access-control-allow-credentials"), "true");
+  assert.match(r.headers.get("access-control-allow-methods") || "", /POST/);
+  assertSecurityHeaders(r);
+});
