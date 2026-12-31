@@ -1,9 +1,9 @@
 # Ekshathe API
 
-**Live backend:** https://ekshathe-server.vercel.app
-**Frontend:** https://ekshathe-client.vercel.app
-**GitHub:** https://github.com/saifur18234/Ekshathe-Server
-**Frontend repo:** https://github.com/saifur18234/Ekshathe-Client
+- **Live backend:** https://ekshathe-server.vercel.app
+- **Frontend:** https://ekshathe-client.vercel.app
+- **GitHub:** https://github.com/saifur18234/Ekshathe-Server
+- **Frontend repo:** https://github.com/saifur18234/Ekshathe-Client
 
 Express + MongoDB server for the Ekshathe social development events platform (Assignment 8 — Hermione). All application logic lives in a single entry point, `index.js`, which also serves as the Vercel serverless function.
 
