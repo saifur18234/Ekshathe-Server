@@ -243,6 +243,49 @@ test("events limit is honoured and clamped safely", async () => {
   assert.equal(garbage.status, 200);
 });
 
+test("upcoming events follow Asia/Dhaka boundaries: yesterday excluded, today included", async () => {
+  // Compute the Dhaka calendar date independently of the server timezone.
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const base = new Date(Date.UTC(+byType.year, +byType.month - 1, +byType.day, 12));
+  const fmt = (dt) => dt.toISOString().slice(0, 10);
+  const yesterday = fmt(new Date(base.getTime() - 86400000));
+  const today = fmt(base);
+  const tomorrow = fmt(new Date(base.getTime() + 86400000));
+
+  const stamp = Date.now();
+  const createdIds = [];
+  try {
+    // Yesterday cannot even be created (create-side Dhaka boundary, 400).
+    const past = await authFetch("POST", "/events", tokenA, validPayload({
+      title: `Phase818 Yesterday ${stamp}`,
+      eventDate: yesterday,
+    }));
+    assert.equal(past.status, 400, "past (Dhaka) date must be rejected on create");
+
+    for (const [label, date] of [["Today", today], ["Tomorrow", tomorrow]]) {
+      const r = await authFetch("POST", "/events", tokenA, validPayload({
+        title: `Phase818 ${label} ${stamp}`,
+        eventDate: date,
+      }));
+      assert.equal(r.status, 201, `${label} (${date}) must be creatable`);
+      createdIds.push((await r.json()).insertedId);
+    }
+
+    const body = await (await get(`/events?search=${encodeURIComponent(`${stamp}`)}`)).json();
+    const titles = body.events.map((e) => e.title);
+    assert.ok(titles.some((t) => t.includes("Today")), "today's event must be listed");
+    assert.ok(titles.some((t) => t.includes("Tomorrow")), "tomorrow's event must be listed");
+    assert.ok(!titles.some((t) => t.includes("Yesterday")), "yesterday must never appear");
+    assert.ok(body.events.every((e) => e.eventDate >= today), "no past-dated event may be returned");
+  } finally {
+    for (const id of createdIds) {
+      await authFetch("DELETE", `/events/${id}`, tokenA).catch(() => {});
+    }
+  }
+});
 
 test("invalid event id is rejected with 400", async () => {
   const r = await get("/events/not-an-object-id");

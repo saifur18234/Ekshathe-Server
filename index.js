@@ -113,10 +113,17 @@ const EVENT_TYPES = [
   "Winter Drive",
 ];
 
+// Event dates are date-only YYYY-MM-DD strings in Asia/Dhaka business time.
+// (formatToParts avoids locale-specific ordering/separator assumptions.)
 const todayString = () => {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
 };
 
 function validateEvent(body) {
