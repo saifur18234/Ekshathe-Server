@@ -33,6 +33,7 @@ const port = process.env.PORT || 8000;
 const client = new MongoClient(process.env.MONGODB_URI);
 let eventCollection;
 let joinCollection;
+let subscriberCollection;
 
 // ---------------- database connection ----------------
 async function connectToMongoDB() {
@@ -48,6 +49,8 @@ async function connectToMongoDB() {
         { unique: true },
       );
       await eventCollection.createIndex({ eventDate: 1 });
+      subscriberCollection = db.collection("newsletter_subscribers");
+      await subscriberCollection.createIndex({ email: 1 }, { unique: true });
     }
   } catch (err) {
     console.error("MongoDB Connection Error:", err?.name || "Error");
@@ -341,6 +344,28 @@ app.get("/joined", verifyToken, asyncHandler(async (req, res) => {
     ])
     .toArray();
   res.json({ events: rows.map((r) => ({ ...r.event, joinedAt: r.joinedAt })) });
+}));
+
+// public: newsletter subscription (no authentication; no public listing)
+app.post("/newsletter/subscribe", asyncHandler(async (req, res) => {
+  const rawEmail = req.body?.email;
+  const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+  if (
+    !email ||
+    email.length > 254 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+  ) {
+    return res.status(400).json({ message: "Please enter a valid email address." });
+  }
+  try {
+    await subscriberCollection.insertOne({ email, subscribedAt: new Date() });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({ message: "This email is already subscribed." });
+    }
+    throw err;
+  }
+  res.status(201).json({ message: "Subscribed successfully." });
 }));
 
 // ---------------- error handler ----------------

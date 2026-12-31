@@ -22,6 +22,7 @@ import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { MongoClient } from "mongodb";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -138,8 +139,26 @@ before(async () => {
   await waitForHealth();
 });
 
+// Subscriber cleanup: deletes ONLY emails created by this run's newsletter
+// tests (tracked below) from the isolated test database.
+const createdSubscriberEmails = [];
+async function cleanupSubscribers() {
+  if (!createdSubscriberEmails.length) return;
+  const mongo = new MongoClient(MONGODB_URI);
+  try {
+    await mongo.connect();
+    await mongo.db(DB_NAME).collection("newsletter_subscribers").deleteMany({
+      email: { $in: [...createdSubscriberEmails] },
+    });
+    createdSubscriberEmails.length = 0;
+  } finally {
+    await mongo.close();
+  }
+}
+
 after(async () => {
   try {
+    await cleanupSubscribers().catch(() => {});
     // Safety net: remove the shared-state event if a test failed mid-flight.
     if (sharedEventId && tokenA) {
       await fetch(`${BASE}/events/${sharedEventId}`, {
@@ -223,6 +242,7 @@ test("events limit is honoured and clamped safely", async () => {
   const garbage = await get("/events?limit=abc");
   assert.equal(garbage.status, 200);
 });
+
 
 test("invalid event id is rejected with 400", async () => {
   const r = await get("/events/not-an-object-id");
@@ -391,4 +411,50 @@ test("CORS preflight behaviour is unchanged with security headers", async () => 
   assert.equal(r.headers.get("access-control-allow-credentials"), "true");
   assert.match(r.headers.get("access-control-allow-methods") || "", /POST/);
   assertSecurityHeaders(r);
+});
+
+// --- Phase 8.8.13: newsletter subscription ---
+
+const subscribe = (email) => authFetch("POST", "/newsletter/subscribe", null, { email });
+
+test("newsletter: valid new email subscribes with 201", async () => {
+  const email = `phase813-${Date.now()}@test.local`;
+  createdSubscriberEmails.push(email);
+  const r = await subscribe(email);
+  assert.equal(r.status, 201);
+  const body = await r.json();
+  assert.equal(typeof body.message, "string");
+});
+
+test("newsletter: email is normalized (trim + lowercase) and duplicates get 409", async () => {
+  const stamp = Date.now();
+  const normalized = `phase813norm-${stamp}@test.local`;
+  createdSubscriberEmails.push(normalized);
+  const first = await subscribe(`  PHASE813NORM-${stamp}@TEST.LOCAL  `);
+  assert.equal(first.status, 201);
+  // Same address, already normalized -> duplicate proves stored form matches.
+  assert.equal((await subscribe(normalized)).status, 409);
+  assert.equal((await subscribe(`Phase813Norm-${stamp}@Test.Local`)).status, 409);
+});
+
+test("newsletter: missing, empty, malformed, oversized and non-string emails get 400", async () => {
+  const bodies = [
+    {},
+    { email: "" },
+    { email: "   " },
+    { email: "not-an-email" },
+    { email: "missing-dot@localhost" },
+    { email: `${"a".repeat(250)}@example.com` },
+    { email: 12345 },
+    { email: null },
+  ];
+  for (const body of bodies) {
+    const r = await authFetch("POST", "/newsletter/subscribe", null, body);
+    assert.equal(r.status, 400, `payload ${JSON.stringify(Object.keys(body))} must be 400, got ${r.status}`);
+  }
+});
+
+test("newsletter: subscriber list is not exposed publicly", async () => {
+  assert.equal((await get("/newsletter/subscribers")).status, 404);
+  assert.equal((await get("/newsletter")).status, 404);
 });
